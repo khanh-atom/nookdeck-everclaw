@@ -50,6 +50,38 @@ export function wantsPage(method: string, path: string): boolean {
   return (method === "GET" || method === "HEAD") && !path.startsWith("/api/");
 }
 
+/**
+ * Run in the 403 page. EverClaw's Remote access shows its apps at this computer's network address, so the management
+ * page refuses them. When the page is inside EverClaw, it asks EverClaw (its `everclaw:app-chat` bridge) to open the
+ * app through EverClaw's proxy instead. The proxy reaches Nookdeck from this computer and on Remote access admits only
+ * browsers signed in to EverClaw, so the server's localhost-only rule decides as before and nothing here grants access.
+ * Only the availability probe goes to any origin; the proxy request goes to the EverClaw that answered. No reply: the
+ * page stays as it is.
+ */
+export const EVERCLAW_PROXY_SCRIPT = `(function () {
+  if (window.parent === window) return;
+  var CHANNEL = "everclaw:app-chat";
+  function ask(action, origin, ms) {
+    return new Promise(function (resolve, reject) {
+      var id = Array.prototype.map.call(window.crypto.getRandomValues(new Uint8Array(16)), function (b) { return (b + 256).toString(16).slice(1); }).join("");
+      var timer;
+      function receive(event) {
+        var data = event.data;
+        if (event.source !== window.parent || (origin !== "*" && event.origin !== origin)
+          || !data || data.type !== CHANNEL + ":result" || data.id !== id) return;
+        clearTimeout(timer);
+        window.removeEventListener("message", receive);
+        if (data.ok === false) reject(new Error(data.error || "EverClaw refused the request."));
+        else resolve(event.origin);
+      }
+      window.addEventListener("message", receive);
+      timer = setTimeout(function () { window.removeEventListener("message", receive); reject(new Error("EverClaw did not answer.")); }, ms);
+      window.parent.postMessage({ type: CHANNEL, id: id, action: action }, origin);
+    });
+  }
+  ask("availability", "*", 3000).then(function (origin) { return ask("proxy", origin, 20000); }).catch(function () {});
+})();`;
+
 /** The HTML 403 shown to a browser on another machine instead of raw JSON. */
 export function forbiddenPage(port: number, lang: Language): string {
   const x = TEXT[lang];
@@ -84,6 +116,7 @@ ${mark}
 <code>${url}</code>
 <a href="/">${x.back}</a>
 </main>
+<script>${EVERCLAW_PROXY_SCRIPT}</script>
 </body>
 </html>
 `;

@@ -132,5 +132,61 @@ test("forbidden page: language choice and escaping of the port", async () => {
   expect(wantsPage("GET", "/api/layout")).toBe(false);
   expect(wantsPage("POST", "/manage/")).toBe(false);
   expect(forbiddenPage(7420, "en")).toContain("http://localhost:7420/manage/");
-  expect(forbiddenPage("7420<script>" as any, "en")).not.toContain("<script>");
+  const injected = forbiddenPage("7420<script>" as any, "en");
+  expect(injected).not.toContain("7420<script>");
+  expect(injected.match(/<script>/g)).toHaveLength(1); // only the page's own EverClaw script
+});
+
+describe("forbidden page: EverClaw proxy request", () => {
+  /** Runs the page script in a fake window; `parent` is the window itself when the page is not in a frame. */
+  async function run(framed: boolean) {
+    const { EVERCLAW_PROXY_SCRIPT } = await import("../src/forbidden-page");
+    const listeners = new Set<(event: any) => void>();
+    const posts: { message: any; origin: string }[] = [];
+    const win: any = {
+      crypto: globalThis.crypto,
+      addEventListener: (_: string, f: (event: any) => void) => listeners.add(f),
+      removeEventListener: (_: string, f: (event: any) => void) => listeners.delete(f),
+    };
+    const parent = { postMessage: (message: any, origin: string) => posts.push({ message, origin }) };
+    win.parent = framed ? parent : win;
+    new Function("window", EVERCLAW_PROXY_SCRIPT)(win);
+    const reply = async (data: any, origin: string, source: any = win.parent) => {
+      for (const f of [...listeners]) f({ data, origin, source });
+      await new Promise((r) => setTimeout(r, 0));
+    };
+    return { posts, listeners, reply };
+  }
+
+  test("does nothing outside a frame", async () => {
+    const { posts, listeners } = await run(false);
+    expect(posts).toEqual([]);
+    expect(listeners.size).toBe(0);
+  });
+
+  test("probes any origin, then asks only the EverClaw that answered for the proxy", async () => {
+    const { posts, listeners, reply } = await run(true);
+    expect(posts).toHaveLength(1);
+    expect(posts[0]!.origin).toBe("*");
+    expect(posts[0]!.message).toMatchObject({ type: "everclaw:app-chat", action: "availability" });
+    const probe = posts[0]!.message.id;
+    expect(probe).toMatch(/^[0-9a-f]{32}$/);
+
+    await reply({ type: "everclaw:app-chat:result", id: probe, available: true }, "http://evil.test", {}); // not the parent
+    await reply({ type: "everclaw:app-chat:result", id: "other", available: true }, "http://evil.test"); // not our request
+    expect(posts).toHaveLength(1);
+
+    await reply({ type: "everclaw:app-chat:result", id: probe, available: true }, "http://mac.tail.ts.net:28667");
+    expect(posts).toHaveLength(2);
+    expect(posts[1]!.origin).toBe("http://mac.tail.ts.net:28667");
+    expect(posts[1]!.message).toMatchObject({ type: "everclaw:app-chat", action: "proxy" });
+    expect(posts[1]!.message.id).not.toBe(probe);
+
+    // a reply from another origin does not settle the proxy request; EverClaw's own reply does, once
+    await reply({ type: "everclaw:app-chat:result", id: posts[1]!.message.id, ok: true }, "http://evil.test");
+    expect(listeners.size).toBe(1);
+    await reply({ type: "everclaw:app-chat:result", id: posts[1]!.message.id, ok: true, enabled: true }, "http://mac.tail.ts.net:28667");
+    expect(listeners.size).toBe(0);
+    expect(posts).toHaveLength(2);
+  });
 });
